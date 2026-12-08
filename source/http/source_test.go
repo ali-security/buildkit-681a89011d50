@@ -2,8 +2,11 @@ package http
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/diff/apply"
@@ -185,6 +188,72 @@ func TestHTTPDefaultName(t *testing.T) {
 
 	ref.Release(context.TODO())
 	ref = nil
+}
+
+func TestHTTPFilenameTraversal(t *testing.T) {
+	t.Parallel()
+
+	// escapeDir lives outside of the snapshot. A filename that is joined
+	// unchecked onto the snapshot directory resolves to a file inside it.
+	escapeDir := t.TempDir()
+	escapePath := strings.TrimPrefix(escapeDir, filepath.VolumeName(escapeDir))
+	traversal := strings.Repeat("../", 32) + strings.TrimLeft(filepath.ToSlash(escapePath), "/") + "/escaped"
+
+	type testCase struct {
+		name     string
+		urlPath  string
+		filename string
+	}
+
+	tests := []testCase{
+		{name: "manual_filename", urlPath: "/foo", filename: traversal},
+	}
+	if runtime.GOOS == "windows" {
+		// backslash is a path separator on Windows, so the base of the URL
+		// path must not be able to traverse out of the snapshot either
+		tests = append(tests, testCase{name: "url_path_backslash", urlPath: "/" + strings.ReplaceAll(traversal, "/", "\\")})
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.TODO()
+
+			hs, err := newHTTPSource(t)
+			require.NoError(t, err)
+
+			server := httpserver.NewTestServer(map[string]httpserver.Response{
+				tc.urlPath: {
+					Etag:    identity.NewID(),
+					Content: []byte("content1"),
+				},
+			})
+			defer server.Close()
+
+			id := &HTTPIdentifier{URL: server.URL + (&url.URL{Path: tc.urlPath}).EscapedPath(), Filename: tc.filename}
+
+			h, err := hs.Resolve(ctx, id, nil, nil)
+			require.NoError(t, err)
+
+			_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+			require.NoError(t, err)
+
+			ref, err := h.Snapshot(ctx, nil)
+			require.NoError(t, err)
+			defer func() {
+				if ref != nil {
+					ref.Release(context.WithoutCancel(ctx))
+					ref = nil
+				}
+			}()
+
+			_, err = os.Lstat(filepath.Join(escapeDir, "escaped"))
+			require.ErrorIs(t, err, os.ErrNotExist, "file was written outside of the snapshot")
+
+			dt, err := readFile(ctx, ref, "escaped")
+			require.NoError(t, err)
+			require.Equal(t, []byte("content1"), dt)
+		})
+	}
 }
 
 func TestHTTPInvalidURL(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,6 +172,35 @@ func TestRuncWorker(t *testing.T) {
 		break
 	}
 	require.Equal(t, 1, len(du2)-len(du), "du1: %+v du2: %+v", formatDiskUsage(du), formatDiskUsage(du2))
+}
+
+func TestRuncWorkerInvalidContainerID(t *testing.T) {
+	t.Parallel()
+	checkRequirement(t)
+
+	workerOpt := newWorkerOpt(t, oci.ProcessSandbox)
+	w, err := base.NewWorker(context.TODO(), workerOpt)
+	require.NoError(t, err)
+
+	ctx := tests.NewCtx("buildkit-test")
+	root, err := w.CacheMgr.New(ctx, nil, nil)
+	require.NoError(t, err)
+	defer root.Release(context.TODO())
+
+	// the bundle directory is derived from the container id, so an id with
+	// path components would place it outside of the executor root
+	escapeDir := t.TempDir()
+	id := strings.Repeat("../", 32) + strings.TrimPrefix(escapeDir, "/") + "/escaped"
+
+	meta := executor.Meta{
+		Args: []string{"/bin/true"},
+		Cwd:  "/",
+	}
+	_, err = w.WorkerOpt.Executor.Run(ctx, id, execMount(root, false), nil, executor.ProcessInfo{Meta: meta}, nil)
+	require.ErrorContains(t, err, "invalid container id")
+
+	_, err = os.Lstat(filepath.Join(escapeDir, "escaped"))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func formatDiskUsage(du []*client.UsageInfo) string {
